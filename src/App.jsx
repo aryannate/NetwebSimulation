@@ -5,10 +5,10 @@ import {
   Target
 } from 'lucide-react';
 
-import { CATALOG, CATEGORIES } from './data/catalog.js';
+import { CATALOG, CATEGORIES, findItem } from './data/catalog.js';
 import { LEVELS } from './data/levels.js';
 import { CONCEPTS } from './data/concepts.js';
-import { computeMetrics, validate, getReq } from './lib/engine.js';
+import { computeMetrics, validate, getReq, computeSuggestedBuild } from './lib/engine.js';
 
 import Modal from './components/Modal.jsx';
 import ConceptView from './components/ConceptView.jsx';
@@ -16,14 +16,37 @@ import KnowledgeBase from './components/KnowledgeBase.jsx';
 import WelcomeScreen from './components/WelcomeScreen.jsx';
 import LevelSelect from './components/LevelSelect.jsx';
 
-const STORAGE_KEY = 'netweb-architect-progress-v1';
+const STORAGE_KEY = 'netweb-architect-state-v1';
 
-const loadProgress = () => {
+const DEFAULT_STATE = {
+  screen: 'welcome',
+  currentLevelIdx: 0,
+  bom: {},
+  activeTab: 'chassis',
+  tutorialStep: 0,
+  progress: { maxUnlocked: 0, completed: [], seen: [] },
+  conceptId: null,
+  showKnowledge: false,
+  showLevels: false,
+  newConceptId: null,
+  showFinale: false,
+  showSolution: false,
+  validationResult: null
+};
+
+const loadState = () => {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) return { maxUnlocked: 0, completed: [], seen: [], ...JSON.parse(raw) };
+    if (!raw) return DEFAULT_STATE;
+    const stored = JSON.parse(raw);
+    return {
+      ...DEFAULT_STATE,
+      ...stored,
+      progress: { ...DEFAULT_STATE.progress, ...(stored.progress || {}) },
+      bom: stored.bom || {},
+    };
   } catch { /* ignore corrupt storage */ }
-  return { maxUnlocked: 0, completed: [], seen: [] };
+  return DEFAULT_STATE;
 };
 
 // Map a build-tab category to its Knowledge Base topic.
@@ -47,6 +70,11 @@ const itemSpecs = (item) => {
   if (item.maxPcie) s.push(`${item.maxPcie} PCIe slots`);
   if (item.maxPsu) s.push(`${item.maxPsu} PSU bays`);
   if (item.cpuSlots) s.push(`${item.cpuSlots} CPU socket${item.cpuSlots > 1 ? 's' : ''}`);
+  if (item.speed) s.push(item.speed);
+  if (item.bandwidth) s.push(item.bandwidth);
+  if (item.efficiency) s.push(item.efficiency);
+  if (item.density) s.push(item.density);
+  if (item.latency) s.push(item.latency);
   return s;
 };
 
@@ -87,28 +115,50 @@ function MetricRow({ label, children, ok }) {
 }
 
 export default function App() {
-  const [screen, setScreen] = useState('welcome'); // 'welcome' | 'play'
-  const [currentLevelIdx, setCurrentLevelIdx] = useState(0);
-  const [bom, setBom] = useState({});
-  const [activeTab, setActiveTab] = useState('chassis');
-  const [tutorialStep, setTutorialStep] = useState(0);
-  const [validationResult, setValidationResult] = useState(null);
+  const [state, setState] = useState(loadState);
+  const {
+    screen, currentLevelIdx, bom, activeTab, tutorialStep,
+    progress, conceptId, showKnowledge, showLevels, newConceptId, showFinale,
+    showSolution, validationResult
+  } = state;
 
-  const [progress, setProgress] = useState(loadProgress);
-  const [conceptId, setConceptId] = useState(null);     // single-topic modal
-  const [showKnowledge, setShowKnowledge] = useState(false);
-  const [showLevels, setShowLevels] = useState(false);
-  const [newConceptId, setNewConceptId] = useState(null); // forced intro pop-up
-  const [showFinale, setShowFinale] = useState(false);
+  const setField = (field, valueOrUpdater) => {
+    setState((prev) => ({
+      ...prev,
+      [field]: typeof valueOrUpdater === 'function'
+        ? valueOrUpdater(prev[field])
+        : valueOrUpdater
+    }));
+  };
+
+  const setScreen = (screen) => setField('screen', screen);
+  const setCurrentLevelIdx = (currentLevelIdx) => setField('currentLevelIdx', currentLevelIdx);
+  const setBom = (bom) => setField('bom', bom);
+  const setActiveTab = (activeTab) => setField('activeTab', activeTab);
+  const setTutorialStep = (tutorialStep) => setField('tutorialStep', tutorialStep);
+  const setProgress = (progressOrUpdater) => setField('progress', progressOrUpdater);
+  const setConceptId = (conceptId) => setField('conceptId', conceptId);
+  const setShowKnowledge = (showKnowledge) => setField('showKnowledge', showKnowledge);
+  const setShowLevels = (showLevels) => setField('showLevels', showLevels);
+  const setShowSolution = (showSolution) => setField('showSolution', showSolution);
+  const setNewConceptId = (newConceptId) => setField('newConceptId', newConceptId);
+  const setShowFinale = (showFinale) => setField('showFinale', showFinale);
+  const setValidationResult = (validationResult) => setField('validationResult', validationResult);
+
+  const saveState = (nextState) => {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(nextState));
+    } catch { /* ignore storage issues */ }
+  };
+
+  useEffect(() => {
+    saveState(state);
+  }, [state]);
 
   const level = LEVELS[currentLevelIdx];
   const req = useMemo(() => getReq(level), [level]);
   const metrics = useMemo(() => computeMetrics(bom, level), [bom, level]);
-
-  // Persist progress whenever it changes.
-  useEffect(() => {
-    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(progress)); } catch { /* ignore */ }
-  }, [progress]);
+  const suggestedBuild = useMemo(() => computeSuggestedBuild(level), [level]);
 
   // Introduce a brand-new concept the first time a level that owns one loads.
   useEffect(() => {
@@ -125,6 +175,7 @@ export default function App() {
     setActiveTab('chassis');
     setTutorialStep(0);
     setValidationResult(null);
+    setShowSolution(false);
   }, []);
 
   const startFresh = () => {
@@ -148,7 +199,7 @@ export default function App() {
   };
 
   const doValidate = () => {
-    const result = validate(bom, level);
+    const result = validate(bom, level, suggestedBuild);
     setValidationResult(result);
     if (result.success) {
       setProgress((p) => ({
@@ -428,19 +479,27 @@ export default function App() {
               </span>
             </div>
 
-            <div className="flex gap-2">
+            <div className="flex flex-col gap-2">
+              <div className="flex gap-2">
+                <button
+                  onClick={() => setBom({})}
+                  className="flex items-center justify-center rounded-lg border border-gray-700 px-3 py-3 text-gray-400 transition-colors hover:bg-gray-800"
+                  title="Clear the build"
+                >
+                  <RotateCcw size={16} />
+                </button>
+                <button
+                  onClick={doValidate}
+                  className="flex flex-1 items-center justify-center rounded-lg bg-blue-600 py-3 font-bold text-white shadow-lg transition-colors hover:bg-blue-500"
+                >
+                  <Activity size={18} className="mr-2" /> Validate Architecture
+                </button>
+              </div>
               <button
-                onClick={() => setBom({})}
-                className="flex items-center justify-center rounded-lg border border-gray-700 px-3 py-3 text-gray-400 transition-colors hover:bg-gray-800"
-                title="Clear the build"
+                onClick={() => setShowSolution(true)}
+                className="rounded-lg border border-gray-700 bg-gray-900 py-3 text-sm font-semibold text-gray-200 transition-colors hover:bg-gray-800"
               >
-                <RotateCcw size={16} />
-              </button>
-              <button
-                onClick={doValidate}
-                className="flex flex-1 items-center justify-center rounded-lg bg-blue-600 py-3 font-bold text-white shadow-lg transition-colors hover:bg-blue-500"
-              >
-                <Activity size={18} className="mr-2" /> Validate Architecture
+                Reveal exact configuration
               </button>
             </div>
           </div>
@@ -532,22 +591,97 @@ export default function App() {
               </div>
             )}
 
-            <div className="flex justify-end gap-3">
-              {validationResult.success ? (
-                <button onClick={advanceLevel} className="flex items-center rounded-lg bg-green-600 px-6 py-2 font-bold text-white transition-colors hover:bg-green-500">
-                  {currentLevelIdx < LEVELS.length - 1 ? 'Proceed to Next Client' : 'Finish Campaign'} <ChevronRight size={18} className="ml-1" />
-                </button>
-              ) : (
-                <button onClick={() => setValidationResult(null)} className="rounded-lg bg-gray-800 px-6 py-2 text-white transition-colors hover:bg-gray-700">
-                  Return to Builder
-                </button>
-              )}
+            <div className="mb-5 grid gap-3 sm:grid-cols-3">
+              <div className="rounded-lg border border-blue-800 bg-blue-900/20 p-3 text-sm text-blue-200">
+                <div className="text-xs uppercase tracking-wide text-blue-400">Component fit</div>
+                <div className="mt-3 text-2xl font-bold text-white">{validationResult.score?.perfect ?? '--'}</div>
+                <div className="mt-1 text-xs text-gray-400">Perfect components</div>
+              </div>
+              <div className="rounded-lg border border-yellow-800 bg-yellow-900/20 p-3 text-sm text-yellow-200">
+                <div className="text-xs uppercase tracking-wide text-yellow-400">Efficiency</div>
+                <div className="mt-3 text-2xl font-bold text-white">{validationResult.score?.unnecessary ?? '--'}</div>
+                <div className="mt-1 text-xs text-gray-400">No extra components</div>
+              </div>
+              <div className="rounded-lg border border-green-800 bg-green-900/20 p-3 text-sm text-green-200">
+                <div className="text-xs uppercase tracking-wide text-green-400">Cost score</div>
+                <div className="mt-3 text-2xl font-bold text-white">{validationResult.score?.cost ?? '--'}</div>
+                <div className="mt-1 text-xs text-gray-400">Budget alignment</div>
+              </div>
+            </div>
+            <div className="mb-5 rounded-lg border border-slate-800 bg-slate-900/90 p-3 text-sm text-gray-300">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold text-white">Total score</span>
+                <span className="font-mono text-lg text-white">{validationResult.score?.total ?? '--'}</span>
+              </div>
+            </div>
+
+            <div className="flex flex-col gap-3">
+              <div className="flex justify-end gap-3">
+                {validationResult.success ? (
+                  <button onClick={advanceLevel} className="flex items-center rounded-lg bg-green-600 px-6 py-2 font-bold text-white transition-colors hover:bg-green-500">
+                    {currentLevelIdx < LEVELS.length - 1 ? 'Proceed to Next Client' : 'Finish Campaign'} <ChevronRight size={18} className="ml-1" />
+                  </button>
+                ) : (
+                  <button onClick={() => setValidationResult(null)} className="rounded-lg bg-gray-800 px-6 py-2 text-white transition-colors hover:bg-gray-700">
+                    Return to Builder
+                  </button>
+                )}
+              </div>
+              <button onClick={() => setShowSolution(true)} className="rounded-lg border border-gray-700 bg-gray-900 px-6 py-2 text-sm font-semibold text-gray-200 transition-colors hover:bg-gray-800">
+                Show exact configuration
+              </button>
             </div>
           </div>
         </Modal>
       )}
 
       {/* Finale */}
+      {showSolution && (
+        <Modal onClose={() => setShowSolution(false)} maxWidth="max-w-3xl">
+          <div className="p-6">
+            <div className="mb-5">
+              <h2 className="text-2xl font-bold text-white">Exact configuration for this level</h2>
+              <p className="mt-2 text-sm text-gray-400">This is a minimal valid build that satisfies the client requirements and shows the best recommended components.</p>
+            </div>
+            <div className="mb-5 grid gap-3 sm:grid-cols-2">
+              <div className="rounded-lg border border-blue-700/30 bg-blue-900/20 p-4">
+                <div className="text-xs font-semibold uppercase tracking-wide text-blue-300">Estimated cost</div>
+                <div className="mt-2 text-2xl font-bold text-white">${suggestedBuild.cost?.toLocaleString() || 0}</div>
+                <div className="mt-1 text-xs text-gray-400">Budget: ${level.budget.toLocaleString()}</div>
+              </div>
+              <div className="rounded-lg border border-gray-700 bg-gray-900 p-4 text-sm text-gray-300">
+                <div className="font-semibold text-white">Why this build?</div>
+                <ul className="mt-3 space-y-2">
+                  {suggestedBuild.reasons.map((reason, idx) => (
+                    <li key={idx} className="rounded-lg bg-gray-950/80 p-3">{reason}</li>
+                  ))}
+                </ul>
+              </div>
+            </div>
+            <div className="rounded-lg border border-gray-800 bg-gray-950 p-4 text-sm text-gray-200">
+              <h3 className="mb-3 text-lg font-semibold text-white">Bill of Materials</h3>
+              <ul className="space-y-3">
+                {Object.entries(suggestedBuild.bom).map(([id, qty]) => {
+                  const item = findItem(id);
+                  return (
+                    <li key={id} className="flex items-start justify-between gap-3 rounded-lg border border-gray-800 bg-gray-900 p-3">
+                      <div>
+                        <div className="font-semibold text-white">{item?.name || id}</div>
+                        <div className="mt-1 text-xs text-gray-400">{item?.desc || ''}</div>
+                      </div>
+                      <div className="text-right">
+                        <div className="font-mono text-green-400">x{qty}</div>
+                        <div className="text-xs text-gray-500">${(item?.price || 0).toLocaleString()}</div>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          </div>
+        </Modal>
+      )}
+
       {showFinale && (
         <Modal onClose={() => setShowFinale(false)} maxWidth="max-w-lg">
           <div className="p-8 text-center">

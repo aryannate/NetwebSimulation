@@ -1,4 +1,4 @@
-import { CATALOG, findItem } from '../data/catalog.js';
+import { CATALOG, ITEM_INDEX, findItem } from '../data/catalog.js';
 
 // Defaults merged under every level's `req` so level data stays terse.
 export const REQ_DEFAULTS = {
@@ -79,12 +79,245 @@ export function computeMetrics(bom, level) {
   return m;
 }
 
+const buildCost = (bom) => {
+  let cost = 0;
+  for (const [id, qty] of Object.entries(bom)) {
+    if (qty <= 0) continue;
+    const item = findItem(id);
+    if (!item) continue;
+    cost += item.price * qty;
+  }
+  return cost;
+};
+
+const countCategory = (bom, category) => {
+  return Object.entries(bom).reduce((sum, [id, qty]) => {
+    const item = findItem(id);
+    return sum + ((item?.category === category) ? qty : 0);
+  }, 0);
+};
+
+const countAocType = (bom, type) => {
+  return Object.entries(bom).reduce((sum, [id, qty]) => {
+    const item = findItem(id);
+    return sum + ((item?.category === 'aoc' && item.type_aoc === type) ? qty : 0);
+  }, 0);
+};
+
+const scorePerfectComponents = (result) => {
+  if (result.success) return 100;
+  const penalty = Math.min(result.issues.length * 18, 100);
+  return Math.max(20, 100 - penalty);
+};
+
+const scoreUnnecessaryComponents = (bom, level) => {
+  const req = getReq(level);
+  const categories = new Set(Object.entries(bom)
+    .filter(([id, qty]) => qty > 0)
+    .map(([id]) => findItem(id)?.category)
+    .filter(Boolean));
+
+  const needed = new Set(['chassis', 'railKit', 'motherboard', 'cpu', 'heatsink', 'memory', 'storage', 'pws']);
+  if (req.tflops > 0 || req.needsNic) needed.add('aoc');
+  if (req.needsRaid) needed.add('raid');
+  if (req.needsTransceiver) needed.add('transceivers');
+  if (countAocType(bom, 'GPU') > 0 || countCategory(bom, 'storage') > 0 || req.needsRaid) needed.add('cable');
+
+  let extra = 0;
+  categories.forEach((cat) => {
+    if (!needed.has(cat)) extra += 1;
+  });
+  const score = Math.max(0, 100 - extra * 25);
+  return score;
+};
+
+const scoreCostEffectiveness = (bom, level, suggested) => {
+  const cost = buildCost(bom);
+  if (cost > level.budget) return 0;
+  const base = Math.max(suggested.cost, 1);
+  const ratio = cost / base;
+  if (ratio <= 1) return 100;
+  const penalty = Math.min((ratio - 1) * 100, 100);
+  return Math.max(0, 100 - penalty);
+};
+
+const scoreResult = (bom, level, result, suggested) => {
+  const perfect = scorePerfectComponents(result);
+  const unnecessary = scoreUnnecessaryComponents(bom, level);
+  const cost = scoreCostEffectiveness(bom, level, suggested);
+  return {
+    perfect,
+    unnecessary,
+    cost,
+    total: Math.round((perfect + unnecessary + cost) / 3)
+  };
+};
+
+const chooseBestItem = (items, filter, rank) => {
+  const candidates = items.filter(filter).sort(rank);
+  return candidates[0] || null;
+};
+
+export function computeSuggestedBuild(level) {
+  const req = getReq(level);
+  const solution = { bom: {}, reasons: [] };
+  const add = (id, qty = 1) => {
+    if (qty <= 0) return;
+    solution.bom[id] = (solution.bom[id] || 0) + qty;
+  };
+  const explain = (text) => solution.reasons.push(text);
+
+  const cpus = Object.values(ITEM_INDEX).filter((item) => item.category === 'cpu');
+  const gpus = Object.values(ITEM_INDEX).filter((item) => item.category === 'aoc' && item.type_aoc === 'GPU');
+  const nics = Object.values(ITEM_INDEX).filter((item) => item.category === 'aoc' && item.type_aoc === 'NIC');
+  const boards = Object.values(ITEM_INDEX).filter((item) => item.category === 'motherboard');
+  const chassisList = Object.values(ITEM_INDEX).filter((item) => item.category === 'chassis');
+  const heatsinks = Object.values(ITEM_INDEX).filter((item) => item.category === 'heatsink');
+  const memories = Object.values(ITEM_INDEX).filter((item) => item.category === 'memory');
+  const storages = Object.values(ITEM_INDEX).filter((item) => item.category === 'storage');
+  const rails = Object.values(ITEM_INDEX).filter((item) => item.category === 'railKit');
+  const raids = Object.values(ITEM_INDEX).filter((item) => item.category === 'raid');
+  const cables = Object.values(ITEM_INDEX).filter((item) => item.category === 'cable');
+  const pwss = Object.values(ITEM_INDEX).filter((item) => item.category === 'pws');
+  const transceivers = Object.values(ITEM_INDEX).filter((item) => item.category === 'transceivers');
+
+  const needGpus = req.tflops > 0;
+  const gpuCount = req.tflops <= 30 ? 1
+    : req.tflops <= 90 ? 1
+    : req.tflops <= 180 ? 2
+    : req.tflops <= 270 ? 3
+    : req.tflops <= 600 ? 4
+    : Math.ceil(req.tflops / 600);
+
+  let chosenGpu = gpus[0];
+  if (req.tflops <= 30) chosenGpu = gpus.find((i) => i.id === 'gpu4') || gpus[0];
+  else if (req.tflops <= 90) chosenGpu = gpus.find((i) => i.id === 'gpu1') || gpus[0];
+  else if (req.tflops <= 180) chosenGpu = gpus.find((i) => i.id === 'gpu3') || gpus[0];
+  else if (req.tflops <= 1500) chosenGpu = gpus.find((i) => i.id === 'gpu2') || gpus[0];
+  else chosenGpu = gpus.find((i) => i.id === 'gpu5') || gpus[0];
+
+  const cpuNeedCores = Math.max(req.minCores, needGpus ? 16 : 16);
+  let chosenCpu = null;
+  let chosenBoard = null;
+  if (req.dualCpu) {
+    chosenBoard = chooseBestItem(boards.filter((board) => board.cpuSlots >= 2), () => true, (a, b) => a.price - b.price);
+    if (chosenBoard) {
+      const matchingCpus = cpus.filter((cpu) => cpu.socket === chosenBoard.socket).sort((a, b) => (a.price / a.cores) - (b.price / b.cores));
+      chosenCpu = matchingCpus.find((cpu) => cpu.cores * 2 >= cpuNeedCores) || matchingCpus[0];
+      if (chosenCpu) {
+        explain(`Chose dual-socket board ${chosenBoard.name} for ${chosenBoard.socket} CPUs.`);
+      }
+    }
+  }
+  if (!chosenCpu) {
+    chosenBoard = chooseBestItem(boards.filter((board) => board.cpuSlots === 1), () => true, (a, b) => a.price - b.price);
+    if (chosenBoard) {
+      const matchingCpus = cpus.filter((cpu) => cpu.socket === chosenBoard.socket).sort((a, b) => (a.price / a.cores) - (b.price / b.cores));
+      chosenCpu = matchingCpus.find((cpu) => cpu.cores >= cpuNeedCores) || matchingCpus[0];
+      if (chosenCpu) {
+        explain(`Chose motherboard ${chosenBoard.name} for socket ${chosenBoard.socket}.`);
+      }
+    }
+  }
+  if (!chosenCpu) {
+    chosenCpu = cpus[0];
+    chosenBoard = boards[0] || null;
+    explain(`Fallback CPU ${chosenCpu.name} selected due to available platform constraints.`);
+  }
+
+  if (chosenBoard) add(chosenBoard.id);
+  const cpuCount = req.dualCpu ? 2 : 1;
+  add(chosenCpu.id, cpuCount);
+  explain(`Selected ${cpuCount}x ${chosenCpu.name} to satisfy core requirements.`);
+
+  const chosenHeatsink = req.needsLiquidCooling
+    ? chooseBestItem(heatsinks, (h) => h.liquid, (a, b) => a.price - b.price)
+    : chooseBestItem(heatsinks, (h) => h.maxTdp >= chosenCpu.tdp, (a, b) => a.price - b.price);
+  if (chosenHeatsink) {
+    add(chosenHeatsink.id, cpuCount);
+    explain(`Picked ${chosenHeatsink.name} to keep the CPU(s) cool.`);
+  }
+
+  const chosenMemory = req.ram <= 64
+    ? memories.find((m) => m.cap === 64)
+    : req.ram <= 128
+      ? memories.find((m) => m.cap === 128)
+      : req.ram <= 256
+        ? memories.find((m) => m.cap === 256)
+        : memories.find((m) => m.cap === 256) || memories[0];
+  if (chosenMemory) {
+    const modules = Math.max(1, Math.ceil(req.ram / chosenMemory.cap));
+    add(chosenMemory.id, modules);
+    explain(`Used ${modules}x ${chosenMemory.cap}GB RAM sticks to reach ${req.ram}GB.`);
+  }
+
+  let chosenStorage = storages.find((d) => d.capacity >= req.storage) || storages[storages.length - 1];
+  if (req.storage > 30.7) chosenStorage = storages[storages.length - 1];
+  if (req.storage > 15.3 && req.storage <= 30.7) chosenStorage = storages.find((d) => d.id === 'ssd5') || storages[storages.length - 1];
+  if (!chosenStorage) chosenStorage = storages[0];
+  const storageQty = Math.max(1, Math.ceil(req.storage / chosenStorage.capacity));
+  add(chosenStorage.id, storageQty);
+  explain(`Selected ${storageQty}x ${chosenStorage.name} to satisfy ${req.storage}TB storage.`);
+
+  if (req.needsRaid) {
+    const raid = chooseBestItem(raids, () => true, (a, b) => a.price - b.price);
+    if (raid) { add(raid.id); explain(`Added RAID controller ${raid.name} for storage redundancy.`); }
+  }
+
+  if (needGpus) {
+    add(chosenGpu.id, gpuCount);
+    explain(`Added ${gpuCount}x ${chosenGpu.name} to meet TFLOPS requirements.`);
+  }
+
+  if (req.needsNic) {
+    const nic = chooseBestItem(nics, () => true, (a, b) => a.price - b.price);
+    if (nic) { add(nic.id); explain(`Added ${nic.name} for high-speed networking.`); }
+  }
+
+  if (req.needsTransceiver) {
+    const transceiver = chooseBestItem(transceivers, () => true, (a, b) => a.price - b.price);
+    if (transceiver) { add(transceiver.id); explain(`Added ${transceiver.name} for optical connectivity.`); }
+  }
+
+  if (countCategory(solution.bom, 'storage') > 0) {
+    const storageCable = chooseBestItem(cables, (c) => c.id === 'cab1', (a, b) => a.price - b.price);
+    if (storageCable) { add(storageCable.id); explain('Included SlimSAS cable to connect storage.'); }
+  }
+  if (countAocType(solution.bom, 'GPU') > 0) {
+    const gpuCable = chooseBestItem(cables, (c) => c.id === 'cab2', (a, b) => a.price - b.price);
+    if (gpuCable) { add(gpuCable.id, countAocType(solution.bom, 'GPU')); explain('Added PCIe power cables for GPUs.'); }
+  }
+
+  const loadPower = computeMetrics(solution.bom, level).power;
+  const requiredPower = Math.ceil(loadPower * 1.2);
+  const psu = chooseBestItem(pwss, (p) => p.wattage >= requiredPower, (a, b) => a.price - b.price) || pwss[pwss.length - 1];
+  if (psu) {
+    const count = req.redundantPower ? 2 : 1;
+    add(psu.id, count);
+    explain(`Added ${count}x ${psu.name} to meet ${requiredPower}W of power demand.`);
+  }
+
+  const chassisItem = chooseBestItem(chassisList, (c) => c.maxPcie >= (countAocType(solution.bom, 'GPU') + countAocType(solution.bom, 'NIC') + (req.needsRaid ? 1 : 0)), (a, b) => a.price - b.price) || chassisList[0];
+  if (chassisItem) { add(chassisItem.id); explain(`Picked chassis ${chassisItem.name} for enough PCIe slots and PSU bays.`); }
+
+  const rail = chooseBestItem(rails, (r) => (chassisItem?.maxPsu || 2) >= 4 ? r.id === 'rk2' : r.id === 'rk1', (a, b) => a.price - b.price);
+  if (rail) { add(rail.id); explain(`Added ${rail.name} for the selected chassis.`); }
+
+  const finalMetrics = computeMetrics(solution.bom, level);
+  solution.metrics = finalMetrics;
+  solution.cost = finalMetrics.cost;
+  return solution;
+}
+
 // ---------------------------------------------------------------------------
 // validate — runs the architecture through the "skeptic" checklist.
 // Each issue carries a `concept` id so the UI can offer a "Learn why" link.
-// Returns { success, issues:[{text, concept}] }.
+// Returns { success, issues:[{text, concept}], metrics, score, suggested }.
 // ---------------------------------------------------------------------------
-export function validate(bom, level) {
+// Each issue carries a `concept` id so the UI can offer a "Learn why" link.
+// Returns { success, issues:[{text, concept}], metrics, score }.
+// ---------------------------------------------------------------------------
+export function validate(bom, level, suggested) {
   const req = getReq(level);
   const m = computeMetrics(bom, level);
   const issues = [];
@@ -161,5 +394,12 @@ export function validate(bom, level) {
   if (m.cost > level.budget)
     fail(`Over budget by $${(m.cost - level.budget).toLocaleString()} (cap $${level.budget.toLocaleString()}).`, 'tco');
 
-  return { success: issues.length === 0, issues, metrics: m };
+  const computedSuggested = suggested || computeSuggestedBuild(level);
+  return {
+    success: issues.length === 0,
+    issues,
+    metrics: m,
+    score: scoreResult(bom, level, { success: issues.length === 0, issues }, computedSuggested),
+    suggested: computedSuggested
+  };
 }
